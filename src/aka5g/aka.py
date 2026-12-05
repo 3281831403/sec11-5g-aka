@@ -23,7 +23,7 @@ STATES = ("idle", "challenged", "authenticated", "consumed", "rejected")
 EVENTS = ("challenge", "respond", "consume", "reject")
 TERMINAL = ("consumed", "rejected")
 MAX_SQN = (1 << 48) - 1
-MAX_STEP = 1 << 32
+MAX_STEP = 1 << 30
 MIN_NAME = 3
 MAX_NAME = 63
 MIN_SECRET = 16
@@ -34,7 +34,7 @@ _TRANSITIONS = {
     ("idle", "challenge"): "challenged",
     ("challenged", "respond"): "authenticated",
     ("challenged", "reject"): "rejected",
-    ("authenticated", "consume"): "authenticated",
+    ("authenticated", "consume"): "consumed",
     ("authenticated", "reject"): "rejected",
 }
 _NEED_STATE = {
@@ -76,7 +76,7 @@ def _name(value):
         raise ValueError(_ERROR)
     if text[0] in ".-" or text[-1] in ".-":
         raise ValueError(_ERROR)
-    if ".." in text or "--" in text:
+    if any(left in ".-" and right in ".-" for left, right in zip(text, text[1:])):
         raise ValueError(_ERROR)
     return text
 
@@ -105,16 +105,16 @@ def derive_vectors(sub, rand, sqn, amf):
     if not isinstance(sub, dict):
         raise ValueError(_ERROR)
     try:
-        key = bytes.fromhex(sub["opc"])
+        key = bytes.fromhex(_hex(sub["k"], 32))
         sn = _name(sub["sn"])
     except (KeyError, TypeError, ValueError):
         raise ValueError(_ERROR) from None
     challenge = _hex(rand, 32)
     sequence = _hex(sqn, 12)
     field = _hex(amf, 4)
-    mac = _derive(key, ("mac", challenge, sequence, field))[:8].hex()
+    mac = _derive(key, ("mac", challenge, sequence, field))[:16].hex()
     res = _derive(key, ("res", challenge, sn))[:8].hex()
-    res_star = _derive(key, ("res*", res))[:8].hex()
+    res_star = _derive(key, ("res*", res, sn))[:8].hex()
     return {
         "sqn": sequence,
         "amf": field,
@@ -127,7 +127,7 @@ def derive_vectors(sub, rand, sqn, amf):
 
 def autn_value(sqn, amf, mac):
     """Return the authentication token laid out as sequence, field, code."""
-    return _hex(amf, 4) + _hex(sqn, 12) + _hex(mac, 32)
+    return _hex(sqn, 12) + _hex(amf, 4) + _hex(mac, 32)
 
 
 def sqn_step(sqn, delta):
@@ -137,10 +137,10 @@ def sqn_step(sqn, delta):
         raise ValueError(_ERROR)
     if not 0 <= delta <= MAX_STEP:
         raise ValueError(_ERROR)
-    value = int(sequence[::-1], 16)
+    value = int(sequence, 16)
     if not 0 <= value <= MAX_SQN:
         raise ValueError(_ERROR)
-    return format((value + delta) % (1 << 40), "012x")
+    return format((value + delta) % (1 << 48), "012x")
 
 
 def verify_response(sub, rand, last_sqn, autn, res_star):
@@ -153,11 +153,11 @@ def verify_response(sub, rand, last_sqn, autn, res_star):
     sequence = token[0:12]
     field = token[12:16]
     vectors = derive_vectors(sub, rand, sequence, field)
-    if not hmac.compare_digest(token[16:32], vectors["mac"][:16]):
+    if not hmac.compare_digest(token[16:], vectors["mac"]):
         return False
     if int(sequence, 16) <= int(last, 16):
         return False
-    return hmac.compare_digest(given[:8], vectors["res_star"][:8])
+    return hmac.compare_digest(given, vectors["res_star"])
 
 
 def auth_step(state, event):
@@ -208,7 +208,7 @@ def evaluate(text, ctx):
     result["sqn"] = sequence
     result["stage"] = "replay"
     result["reason"] = "replay"
-    if int(sequence, 16) < int(last, 16):
+    if int(sequence, 16) <= int(last, 16):
         return result
     result["stage"] = "response"
     result["reason"] = "bad_response"
